@@ -34,7 +34,9 @@ from typing import Any
 
 from .fulfillment import Fulfillment
 from .model import IdempotencyConflict, Route, Table, canonical_json
+from .reader import decode_marker
 from .recovery import Recovery
+from .shuttle import Shuttle
 from .store import Store
 
 
@@ -123,8 +125,33 @@ class Service:
             lock=self._lock,
             on_change=self._persist,
         )
+        self.shuttle = Shuttle(
+            lock=self._lock,
+            on_change=self._persist,
+            resolve_guide=self._resolve_platform_guide,
+        )
         self._idempotency: dict[str, dict[str, Any]] = {}
         self._restore()
+
+    def _resolve_platform_guide(
+        self, issue: str, orientation: str, sign: str
+    ) -> dict[str, Any]:
+        """Resolve a platform guidance binding to the foldout's actual page.
+
+        The binding names an issued issue number, one of its two reading
+        orientations and a sign marker id.  Page numbers come from the layout
+        engine through :func:`tactile.reader.decode_marker`; a missing issue
+        or marker raises the same machine-readable errors as the read API.
+        """
+
+        release = self.store.find_issue(issue)
+        decoded = decode_marker(release, orientation, sign)
+        return {
+            "page": decoded["page"],
+            "page_count": decoded["page_count"],
+            "marker": decoded["marker"],
+            "items_on_page": decoded["items_on_page"],
+        }
 
     # -- persistence -----------------------------------------------------
 
@@ -158,6 +185,7 @@ class Service:
                 "payment_seq": self.recovery._payment_seq,
                 "refund_seq": self.recovery._refund_seq,
             },
+            "shuttle": self.shuttle.to_state(),
             "idempotency": self._idempotency,
         }
 
@@ -210,6 +238,7 @@ class Service:
             self.recovery._refund_seq = recovery.get("refund_seq", 0)
             self.recovery._sync_seqs()
             self._idempotency = data.get("idempotency", {})
+            self.shuttle.load_state(data.get("shuttle", {}))
 
     # -- idempotency -----------------------------------------------------
 

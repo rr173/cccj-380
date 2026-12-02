@@ -24,6 +24,45 @@ There are no third-party dependencies; Python 3.10+ with the standard library
 is enough. Without `--state` the service keeps everything in memory, which is
 what the existing release tests rely on.
 
+## Wheelchair shuttle bookings
+
+The same HTTP service now also runs the accessible wheelchair shuttle booking
+capability for the 无障碍出行中心: a dispatcher registers and enables one
+whole operating-day timetable (trips with wheelchair capacity and ordered
+station/platform/arrival-departure stops), and every platform guidance binding
+names an **issued** foldout `issue` + reading `orientation` + sign marker;
+itinerary legs return the foldout's **computed actual page** for boarding and
+alighting guidance.
+
+The engine accounts wheelchair spaces per adjacent stop pair, keeps a whole
+group together, enforces the 5-minute same-station transfer and the
+three-leg maximum, ranks itineraries by earliest arrival → fewest legs →
+lexicographic `(trip_no, board_stop_seq, alight_stop_seq)`, handles
+half-open platform suspensions and missed departures by releasing only
+unboarded legs while keeping boarded legs and their seats, re-plans from the
+original origin or the last boarded leg's planned alighting stop, and runs a
+FIFO atomic refill (waitlisted bookings never hold partial seats). Boarding
+confirmation names the current next segment and the reservation version;
+reconfiguration bumps the version so stale confirmations are `409
+stale_version`. All writes share the service lock and a monotonic event log,
+and the shuttle state is included in the atomic `--state` snapshot and
+restored on restart.
+
+Full Chinese API usage with curl walkthrough and error codes:
+[`SHUTTLE.md`](SHUTTLE.md). Runnable end-to-end walkthrough with assertions:
+
+```sh
+python3 scripts/shuttle_demo.py                 # boots its own ephemeral server
+python3 scripts/seed_demo_state.py --state /tmp/shuttle.json
+python3 -m tactile serve --state /tmp/shuttle.json --port 8000
+```
+
+The shuttle suite (`tests/test_shuttle.py`, 30 tests over real HTTP) covers
+page resolution, ordering, segment capacity/FIFO refill, suspension
+boundaries and independent revocation, missed-leg recovery with boarded
+prefixes, transfer/trip limits, versioned boarding, cancellation
+eligibility, idempotency, restart durability and concurrent ordering.
+
 ## Tests
 
 ```sh
@@ -451,3 +490,9 @@ The response's `current_release.faces` carries the digests to post back to
 * `tactile/service.py` — composition, idempotency, durable state file.
 * `tactile/server.py` — HTTP handler; `tactile/__main__.py` — CLI.
 * `tactile/samples.py` — two sample table versions and a sample route.
+* `tactile/shuttle.py` — wheelchair shuttle timetable, segment capacity,
+  itinerary optimization, suspensions/missed-boarding recovery, FIFO refill,
+  versioned boarding and cancellation; routes under `/api/shuttle/...`
+  (see [`SHUTTLE.md`](SHUTTLE.md)).
+* `scripts/shuttle_demo.py` — asserted end-to-end shuttle walkthrough;
+  `scripts/seed_demo_state.py` — seed a foldout + timetable state for curl.

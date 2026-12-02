@@ -21,6 +21,7 @@ from .model import (
 from .recovery import Recovery
 from .samples import SAMPLE_TABLES, demo_payload, sample_route
 from .service import Service
+from .shuttle import Shuttle
 from .store import Store, diff_layouts
 
 __all__ = [
@@ -32,6 +33,7 @@ __all__ = [
     "Route",
     "SAMPLE_TABLES",
     "Service",
+    "Shuttle",
     "Store",
     "Table",
     "TactileError",

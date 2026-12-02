@@ -213,6 +213,153 @@ SCHEMA = {
 }
 
 
+SHUTTLE_SCHEMA = {
+    "description": (
+        "Wheelchair shuttle booking inside the tactile leaflet service.  Time "
+        "is integer minutes after midnight; one operating day does not cross "
+        "midnight.  The timetable for a day is registered and enabled once "
+        "as a whole and then fixed.  Every platform stop binds its boarding "
+        "guidance to an issued foldout {issue, orientation, sign}; itinerary "
+        "legs return the resolved actual foldout page."
+    ),
+    "rules": {
+        "capacity": (
+            "Wheelchair spaces are accounted separately on every adjacent "
+            "stop pair of a trip.  A group of N occupies N spaces on each "
+            "pair its leg covers; after alighting, later pairs of the same "
+            "trip are free for other bookings.  The whole group always rides "
+            "the same legs together."
+        ),
+        "transfer": "Same-station transfers need at least 5 minutes between alighting arrival and next boarding departure.",
+        "max_trips": "A complete itinerary uses at most 3 legs on distinct trips.",
+        "ordering": (
+            "Feasible itineraries are ranked by earliest final arrival, then "
+            "fewest legs, then lexicographic comparison of each leg's "
+            "(trip_no, boarding stop seq, alighting stop seq) in leg order."
+        ),
+        "suspension": (
+            "A suspension is a half-open [start_minute, end_minute) interval on "
+            "one platform.  An unboarded leg is unavailable when its boarding "
+            "departure minute is inside its boarding platform's interval or "
+            "its alighting arrival minute is inside its alighting platform's "
+            "interval.  Trains pass through; already boarded legs keep their "
+            "original alighting connection.  Revoking a record lifts only that "
+            "record."
+        ),
+        "recovery": (
+            "When an itinerary fails, all unboarded legs are released and "
+            "boarded legs with their pair seats are kept; re-planning starts "
+            "from the original origin or from the last boarded leg's original "
+            "alighting stop, respecting the current clock, the passenger's "
+            "earliest minute and the 5-minute transfer.  A FIFO refill over "
+            "original booking order completes deficient bookings atomically; "
+            "a booking missing any leg stays waitlisted and holds no partial "
+            "seats.  Complete valid reservations are left untouched."
+        ),
+        "boarding": (
+            "Station staff confirm the whole group at the departure minute, "
+            "naming the current next segment id and the booking version they "
+            "saw.  A stale version (after reconfiguration) is 409 "
+            "stale_version.  Advancing the clock past a held leg's departure "
+            "without confirmation marks it missed and triggers recovery."
+        ),
+        "cancellation": (
+            "A passenger with no boarded leg, or one who has reached the "
+            "previous boarded leg's scheduled alighting minute, may cancel "
+            "the unperformed remainder and release its seats.  A completed "
+            "booking (boarded and arrived at the destination) is terminal."
+        ),
+        "durability": (
+            "All writes share one lock and one monotonic event order; with "
+            "--state FILE the whole shuttle state is snapshotted atomically "
+            "and restored on restart."
+        ),
+    },
+    "timetable_registration": {
+        "method": "POST",
+        "path": "/api/shuttle/days/{day}/timetable",
+        "body": {
+            "trips": [
+                {
+                    "trip_no": "W1 (unique within the day)",
+                    "wheelchair_capacity": "int >= 1, spaces per adjacent pair",
+                    "stops": [
+                        {
+                            "station": "station code/name",
+                            "platform": "platform code, unique platform identity",
+                            "minute": "shorthand: arrive == depart",
+                            "arrive_minute": "or explicit arrival",
+                            "depart_minute": "or explicit departure",
+                            "guide": {
+                                "issue": "issued foldout issue number",
+                                "orientation": "origin|destination",
+                                "sign": "marker/item id in that direction",
+                            },
+                        }
+                    ],
+                }
+            ]
+        },
+        "notes": (
+            "Stops are ordered; their array index is the 0-based stop sequence "
+            "used by the tie-break.  Times must be non-decreasing.  Every "
+            "guide binding must resolve to a real page of an issued foldout; "
+            "the whole registration is all-or-nothing and a second "
+            "registration for the day is 409 timetable_already_enabled."
+        ),
+    },
+    "clock": {
+        "method": "POST",
+        "path": "/api/shuttle/days/{day}/clock",
+        "body": {"minute": "absolute minute 0..1440 (monotonic)"},
+        "alternative": {"advance": "positive delta minutes"},
+    },
+    "suspension": {
+        "register": "POST /api/shuttle/days/{day}/suspensions",
+        "register_body": {
+            "platform": "platform code from the timetable",
+            "start_minute": "int",
+            "end_minute": "int, start < end; interval is [start, end)",
+            "reason": "optional string",
+        },
+        "revoke": "POST /api/shuttle/days/{day}/suspensions/{suspension_id}/revoke",
+        "list": "GET /api/shuttle/days/{day}/suspensions",
+    },
+    "booking": {
+        "create": "POST /api/shuttle/days/{day}/bookings",
+        "create_body": {
+            "origin_station": "station served by the timetable",
+            "destination_station": "different served station",
+            "earliest_minute": "int 0..1439, earliest departable minute",
+            "wheelchairs": "int >= 1, wheelchair spaces needed together",
+            "actor": "optional passenger/staff label",
+        },
+        "query": "GET /api/shuttle/bookings/{booking_id}",
+        "list_day": "GET /api/shuttle/days/{day}/bookings",
+        "board": "POST /api/shuttle/bookings/{booking_id}/board",
+        "board_body": {
+            "segment_id": "the current next segment id from the booking view",
+            "version": "booking version seen by staff",
+            "actor": "optional staff label",
+        },
+        "cancel": "POST /api/shuttle/bookings/{booking_id}/cancel",
+        "cancel_body": {"reason": "optional string"},
+        "statuses": [
+            "waitlist (no complete chain yet; boarded prefix may remain)",
+            "booked (complete itinerary, nothing boarded)",
+            "in_progress (at least one leg boarded)",
+            "completed (boarded and reached final destination)",
+            "cancelled",
+        ],
+    },
+    "events": "GET /api/shuttle/events?day={day} -> monotonic total-order audit log",
+    "idempotency": (
+        "Every write accepts an Idempotency-Key header or idempotency_key body "
+        "field with the same replay/conflict semantics as the leaflet API."
+    ),
+}
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "TactileLeaflet/1.0"
     service: Service  # injected by make_server
@@ -510,6 +657,127 @@ class Handler(BaseHTTPRequestHandler):
             return True
         return False
 
+    # -- wheelchair shuttle bookings -------------------------------------
+
+    def _shuttle_route(
+        self, method: str, parts: list[str], query: dict[str, list[str]]
+    ) -> bool:
+        if len(parts) < 2 or parts[0] != "api" or parts[1] != "shuttle":
+            return False
+        shuttle = self.service.shuttle
+        tail = parts[2:]
+
+        if tail == ["schema"] and method == "GET":
+            self._send(200, SHUTTLE_SCHEMA)
+            return True
+        if tail == [] and method == "GET":
+            self._send(
+                200,
+                {
+                    "service": "wheelchair-shuttle",
+                    "schema": "/api/shuttle/schema",
+                    "endpoints": [
+                        "POST /api/shuttle/days/{day}/timetable",
+                        "GET  /api/shuttle/days/{day}/timetable",
+                        "GET  /api/shuttle/days/{day}",
+                        "POST /api/shuttle/days/{day}/clock",
+                        "POST /api/shuttle/days/{day}/suspensions",
+                        "GET  /api/shuttle/days/{day}/suspensions",
+                        "POST /api/shuttle/days/{day}/suspensions/{sid}/revoke",
+                        "POST /api/shuttle/days/{day}/bookings",
+                        "GET  /api/shuttle/days/{day}/bookings",
+                        "GET  /api/shuttle/bookings/{booking_id}",
+                        "POST /api/shuttle/bookings/{booking_id}/board",
+                        "POST /api/shuttle/bookings/{booking_id}/cancel",
+                        "GET  /api/shuttle/events?day=",
+                    ],
+                },
+            )
+            return True
+        if tail == ["events"] and method == "GET":
+            self._send(200, shuttle.list_events(_one(query, "day", required=False)))
+            return True
+
+        # /api/shuttle/bookings/{id}[/board|/cancel]
+        if len(tail) >= 2 and tail[0] == "bookings":
+            booking_id = tail[1]
+            if len(tail) == 2 and method == "GET":
+                self._send(200, shuttle.get_booking(booking_id))
+                return True
+            if len(tail) == 3 and tail[2] == "board" and method == "POST":
+                self._write(
+                    "shuttle.booking.board",
+                    lambda data: shuttle.confirm_boarding(booking_id, data),
+                )
+                return True
+            if len(tail) == 3 and tail[2] == "cancel" and method == "POST":
+                self._write(
+                    "shuttle.booking.cancel",
+                    lambda data: shuttle.cancel_booking(booking_id, data),
+                )
+                return True
+            return False
+
+        # /api/shuttle/days/{day}/...
+        if len(tail) >= 2 and tail[0] == "days":
+            day = tail[1]
+            rest = tail[2:]
+            if not rest and method == "GET":
+                self._send(200, shuttle.day_view(day))
+                return True
+            if rest == ["timetable"]:
+                if method == "POST":
+                    self._write(
+                        "shuttle.timetable.register",
+                        lambda data: shuttle.register_timetable(day, data),
+                        status=201,
+                    )
+                    return True
+                if method == "GET":
+                    self._send(200, shuttle.get_timetable(day))
+                    return True
+            if rest == ["clock"] and method == "POST":
+                self._write(
+                    "shuttle.clock.advance",
+                    lambda data: shuttle.advance_clock(day, data),
+                )
+                return True
+            if rest == ["suspensions"]:
+                if method == "POST":
+                    self._write(
+                        "shuttle.suspension.register",
+                        lambda data: shuttle.register_suspension(day, data),
+                        status=201,
+                    )
+                    return True
+                if method == "GET":
+                    self._send(200, shuttle.list_suspensions(day))
+                    return True
+            if (
+                len(rest) == 3
+                and rest[0] == "suspensions"
+                and rest[2] == "revoke"
+                and method == "POST"
+            ):
+                suspension_id = rest[1]
+                self._write(
+                    "shuttle.suspension.revoke",
+                    lambda data: shuttle.revoke_suspension(day, suspension_id, data),
+                )
+                return True
+            if rest == ["bookings"]:
+                if method == "POST":
+                    self._write(
+                        "shuttle.booking.create",
+                        lambda data: shuttle.create_booking(day, data),
+                        status=201,
+                    )
+                    return True
+                if method == "GET":
+                    self._send(200, shuttle.list_bookings(day))
+                    return True
+        return False
+
     # -- plumbing --------------------------------------------------------
 
     def log_message(self, fmt: str, *args) -> None:  # quieter tests
@@ -679,6 +947,8 @@ class Handler(BaseHTTPRequestHandler):
             if self._fulfillment_route(method, parts, query):
                 return None
             if self._recovery_route(method, parts, query):
+                return None
+            if self._shuttle_route(method, parts, query):
                 return None
             if method == "GET" and parts == ["ui"]:
                 return self._send_html(200, UI_HTML)
