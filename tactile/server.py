@@ -18,6 +18,28 @@ Routes
 ``GET  /api/artifacts/{id}/preview?orientation=``
 ``POST /api/artifacts/{id}/supersede``  {"reason"}
 ``GET  /api/issues/{issue}?orientation=&marker=&page=``
+``GET  /api/issues/{issue}``         issue + its press batches and physical stock
+
+Physical kits and recalls
+-------------------------
+``POST /api/batches``               {"batch_id", "issue", "orientation", "quantity"}
+``GET  /api/batches/{id}``
+``GET  /api/batches/{id}/kits``      every kit carrying a sheet from this batch
+``POST /api/batches/{id}/recall``   {"reason"?}; permanent, cascades to kits
+``POST /api/kits``                  {"station", "issue", "kits": [...]} all-or-nothing
+``GET  /api/kits/{kit_id}``
+``GET  /api/stock?station=&issue=``
+``POST /api/orders``                {"station", "issue", "quantity"}
+``GET  /api/orders?station=&issue=`` / ``GET /api/orders/{id}``
+``POST /api/orders/{id}/deliver``   {"kit_ids": [whole current reservation]}
+``GET  /api/returns?batch=|status=|station=|issue=``
+``POST /api/returns``               {"kit_ids": [...], "collected_by"?}
+
+Every write accepts an ``Idempotency-Key`` header, or an ``idempotency_key``
+body field.  The same key with the same canonical body replays the original
+response; the same key with a different body is ``409 idempotency_conflict``.
+With ``--state FILE`` all of the above is snapshotted atomically and restored
+on start-up.
 """
 
 from __future__ import annotations
@@ -30,7 +52,7 @@ from urllib.parse import parse_qs, urlparse
 from .model import TactileError
 from .preview import preview as preview_artifact, preview_release
 from .samples import SAMPLE_TABLES
-from .store import Store
+from .service import Service
 
 
 SCHEMA = {
@@ -87,12 +109,220 @@ SCHEMA = {
         "Reading requires an issued release id. Marker tokens are decoded to the "
         "page of their target item in the original orientation."
     ),
+    "fulfillment": {
+        "description": (
+            "Physical kits: press batches, station stock, orders, handover and "
+            "recalls. All write requests accept an Idempotency-Key header."
+        ),
+        "batch": {
+            "batch_id": "string",
+            "issue": "issue number of an issued leaflet",
+            "orientation": "origin|destination",
+            "quantity": "int >= 1",
+        },
+        "registration": {
+            "station": "string",
+            "issue": "issue number",
+            "kits": [
+                {
+                    "kit_id": "unique kit number",
+                    "batches": {"origin": "batch id", "destination": "batch id"},
+                }
+            ],
+        },
+        "kit_states": [
+            "in_stock",
+            "reserved",
+            "quarantined",
+            "delivered",
+            "pending_return",
+            "returned",
+        ],
+        "order": {
+            "station": "string",
+            "issue": "issue number",
+            "quantity": "int >= 1",
+        },
+        "delivery": {
+            "kit_ids": (
+                "every kit number currently reserved to this order, exactly once; "
+                "the handover is all-or-nothing and cannot be repeated"
+            )
+        },
+        "collection": {
+            "kit_ids": ["kit numbers with a pending return obligation"],
+            "collected_by": "string?",
+        },
+        "recall": {"reason": "string?"},
+        "idempotency": (
+            "Idempotency-Key header or idempotency_key body field; identical "
+            "replay returns the first response, different content is 409."
+        ),
+    },
 }
 
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "TactileLeaflet/1.0"
-    store: Store  # injected by make_server
+    service: Service  # injected by make_server
+
+    @property
+    def store(self):
+        return self.service.store
+
+    # -- physical inventory, orders, handover, recalls --------------------
+
+    def _idempotency_key(self) -> str | None:
+        header = self.headers.get("Idempotency-Key") or self.headers.get(
+            "X-Idempotency-Key"
+        )
+        return header.strip() if header and header.strip() else None
+
+    def _write(
+        self, operation: str, handler, *, status: int = 200
+    ) -> None:
+        """Read the JSON body, run the write under the key, and respond.
+
+        A key may be supplied as the ``Idempotency-Key`` header or as an
+        ``idempotency_key`` body field.  Replays return the original status and
+        body; content differences are rejected by :class:`Service`.
+        """
+
+        payload = self._read_json()
+        if not isinstance(payload, dict):
+            raise TactileError("request body must be an object")
+        key = self._idempotency_key()
+        if key is None:
+            body_key = payload.get("idempotency_key")
+            if body_key is not None:
+                if not isinstance(body_key, str) or not body_key.strip():
+                    raise TactileError("idempotency_key must be a non-empty string")
+                key = body_key.strip()
+        final_status, body = self.service.write(
+            operation,
+            key,
+            payload,
+            lambda data: (status, handler(data)),
+        )
+        return self._send(final_status, body)
+
+    def _fulfillment_route(
+        self, method: str, parts: list[str], query: dict[str, list[str]]
+    ) -> bool:
+        if not parts or parts[0] != "api":
+            return False
+        fulfillment = self.service.fulfillment
+
+        if parts[1:] == ["batches"] and method == "POST":
+            self._write("batch.register", lambda data: fulfillment.register_batch(data), status=201)
+            return True
+        if len(parts) == 3 and parts[1] == "batches" and method == "GET":
+            self._send(200, fulfillment.get_batch(parts[2]))
+            return True
+        if (
+            len(parts) == 4
+            and parts[1] == "batches"
+            and parts[3] == "kits"
+            and method == "GET"
+        ):
+            self._send(200, fulfillment.kits_for_batch(parts[2]))
+            return True
+        if (
+            len(parts) == 4
+            and parts[1] == "batches"
+            and parts[3] == "recall"
+            and method == "POST"
+        ):
+            self._write(
+                "batch.recall",
+                lambda data: fulfillment.recall_batch(
+                    parts[2], reason=data.get("reason")
+                ),
+            )
+            return True
+
+        if parts[1:] == ["kits"] and method == "POST":
+            self._write(
+                "kits.register", lambda data: fulfillment.register_kits(data), status=201
+            )
+            return True
+        if len(parts) == 3 and parts[1] == "kits" and method == "GET":
+            self._send(200, fulfillment.get_kit(parts[2]))
+            return True
+        if parts[1:] == ["stock"] and method == "GET":
+            station = _one(query, "station")
+            self._send(
+                200,
+                fulfillment.get_stock(
+                    station, _one(query, "issue", required=False)
+                ),
+            )
+            return True
+
+        if parts[1:] == ["orders"] and method == "POST":
+            self._write(
+                "order.create", lambda data: fulfillment.create_order(data), status=201
+            )
+            return True
+        if parts[1:] == ["orders"] and method == "GET":
+            self._send(
+                200,
+                fulfillment.list_orders(
+                    station=_one(query, "station", required=False),
+                    issue=_one(query, "issue", required=False),
+                ),
+            )
+            return True
+        if len(parts) == 3 and parts[1] == "orders" and method == "GET":
+            self._send(200, fulfillment.get_order(parts[2]))
+            return True
+        if (
+            len(parts) == 4
+            and parts[1] == "orders"
+            and parts[3] == "deliver"
+            and method == "POST"
+        ):
+            self._write(
+                "order.deliver",
+                lambda data: fulfillment.deliver(
+                    parts[2], data.get("kit_ids")
+                ),
+            )
+            return True
+
+        if parts[1:] == ["returns"] and method == "POST":
+            self._write("returns.collect", lambda data: fulfillment.collect_returns(
+                data.get("kit_ids"), collected_by=data.get("collected_by")
+            ))
+            return True
+        if parts[1:] == ["returns"] and method == "GET":
+            self._send(
+                200,
+                fulfillment.list_returns(
+                    batch=_one(query, "batch", required=False),
+                    status=_one(query, "status", required=False),
+                    station=_one(query, "station", required=False),
+                    issue=_one(query, "issue", required=False),
+                ),
+            )
+            return True
+
+        if len(parts) == 3 and parts[1] == "issues" and method == "GET":
+            page = _optional_int(query, "page")
+            if "orientation" not in query and page is None and "marker" not in query:
+                self._send(200, self.service.resolve_issue(parts[2]))
+            else:
+                self._send(
+                    200,
+                    self.service.read_issue(
+                        parts[2],
+                        orientation=_one(query, "orientation"),
+                        page=page,
+                        marker=_one(query, "marker", required=False),
+                    ),
+                )
+            return True
+        return False
 
     # -- plumbing --------------------------------------------------------
 
@@ -138,9 +368,15 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and parts == ["health"]:
                 return self._send(200, {"status": "ok"})
             if method == "GET" and parts[:2] == ["api", "issues"] and len(parts) == 3:
+                if (
+                    "orientation" not in query
+                    and "marker" not in query
+                    and "page" not in query
+                ):
+                    return self._send(200, self.service.resolve_issue(parts[2]))
                 return self._send(
                     200,
-                    self.store.read_issue(
+                    self.service.read_issue(
                         parts[2],
                         orientation=_one(query, "orientation"),
                         page=_optional_int(query, "page"),
@@ -170,40 +406,36 @@ class Handler(BaseHTTPRequestHandler):
                     ],
                 )
             if method == "POST" and parts == ["api", "artifacts"]:
-                payload = self._read_json()
-                if not isinstance(payload, dict):
-                    raise TactileError("request body must be an object")
-                result = self.store.create(
-                    payload.get("route"),
-                    payload.get("table"),
+                return self._write(
+                    "artifacts.create",
+                    lambda data: self.store.create(
+                        data.get("route"), data.get("table")
+                    ),
+                    status=201,
                 )
-                return self._send(201, result)
             if len(parts) >= 3 and parts[0] == "api" and parts[1] == "artifacts":
                 artifact_id = parts[2]
                 if method == "GET" and len(parts) == 3:
                     return self._send(200, self.store.get_artifact(artifact_id))
                 if method == "POST" and parts[3:] == ["supersede"]:
-                    payload = self._read_json()
-                    if not isinstance(payload, dict):
-                        raise TactileError("request body must be an object")
-                    reason = payload.get("reason", "withdrawn")
-                    if not isinstance(reason, str) or not reason.strip():
-                        raise TactileError("reason must be a non-empty string")
-                    return self._send(
-                        200,
-                        self.store.supersede(artifact_id, reason=reason.strip()),
-                    )
+                    def supersede(data):
+                        reason = data.get("reason", "withdrawn")
+                        if not isinstance(reason, str) or not reason.strip():
+                            raise TactileError("reason must be a non-empty string")
+                        return self.store.supersede(
+                            artifact_id, reason=reason.strip()
+                        )
+
+                    return self._write("artifact.supersede", supersede)
                 if method == "POST" and parts[3:] == ["revise"]:
-                    payload = self._read_json()
-                    if not isinstance(payload, dict):
-                        raise TactileError("request body must be an object")
-                    return self._send(
-                        201,
-                        self.store.revise(
+                    return self._write(
+                        "artifact.revise",
+                        lambda data: self.store.revise(
                             artifact_id,
-                            table_raw=payload.get("table"),
-                            route_raw=payload.get("route"),
+                            table_raw=data.get("table"),
+                            route_raw=data.get("route"),
                         ),
+                        status=201,
                     )
                 if method == "GET" and parts[3:] == ["preview"]:
                     orientation = _one(query, "orientation")
@@ -234,19 +466,19 @@ class Handler(BaseHTTPRequestHandler):
                 if method == "GET" and len(parts) == 3:
                     return self._send(200, self.store.get_release(release_id))
                 if method == "POST" and parts[3:] == ["review"]:
-                    payload = self._read_json()
-                    if not isinstance(payload, dict):
-                        raise TactileError("request body must be an object")
-                    return self._send(
-                        200,
-                        self.store.review(
+                    return self._write(
+                        "release.review",
+                        lambda data: self.store.review(
                             release_id,
-                            payload.get("reviewer"),
-                            payload.get("faces"),
+                            data.get("reviewer"),
+                            data.get("faces"),
                         ),
                     )
                 if method == "POST" and parts[3:] == ["publish"]:
-                    return self._send(200, self.store.publish(release_id))
+                    return self._write(
+                        "release.publish",
+                        lambda data: self.store.publish(release_id),
+                    )
                 if method == "GET" and parts[3:] == ["preview"]:
                     orientation = _one(query, "orientation")
                     return self._send(
@@ -258,6 +490,8 @@ class Handler(BaseHTTPRequestHandler):
                             page=_optional_int(query, "page"),
                         ),
                     )
+            if self._fulfillment_route(method, parts, query):
+                return None
             if method == "GET" and parts == ["ui"]:
                 return self._send_html(200, UI_HTML)
             if method == "GET" and not parts:
@@ -336,18 +570,23 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address, handler, store: Store, verbose: bool = False):
+    def __init__(self, address, handler, service: Service, verbose: bool = False):
         super().__init__(address, handler)
-        self.store = store
+        self.service = service
+        self.store = service.store
         self.verbose = verbose
 
 
 def make_server(
-    host: str = "127.0.0.1", port: int = 8000, *, store: Store | None = None
+    host: str = "127.0.0.1",
+    port: int = 8000,
+    *,
+    service: Service | None = None,
+    state_path: str | None = None,
 ) -> Server:
-    store = store or Store()
-    handler = type("BoundHandler", (Handler,), {"store": store})
-    return Server((host, port), handler, store)
+    service = service or Service(state_path=state_path)
+    handler = type("BoundHandler", (Handler,), {"service": service})
+    return Server((host, port), handler, service, verbose=False)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -355,6 +594,7 @@ def main(argv: list[str] | None = None) -> int:
     host = "127.0.0.1"
     port = 8000
     verbose = False
+    state_path = None
     index = 0
     while index < len(argv):
         arg = argv[index]
@@ -364,16 +604,22 @@ def main(argv: list[str] | None = None) -> int:
         elif arg in {"--port", "-p"}:
             port = int(argv[index + 1])
             index += 2
+        elif arg in {"--state", "-s"}:
+            state_path = argv[index + 1]
+            index += 2
         elif arg in {"--verbose", "-v"}:
             verbose = True
             index += 1
         elif arg in {"--help", "-h"}:
-            print("usage: python -m tactile [--host H] [--port P] [--verbose]")
+            print(
+                "usage: python -m tactile [--host H] [--port P] "
+                "[--state FILE] [--verbose]"
+            )
             return 0
         else:
             print(f"unknown argument: {arg}", file=sys.stderr)
             return 2
-    server = make_server(host, port)
+    server = make_server(host, port, state_path=state_path)
     server.verbose = verbose
     print(f"listening on http://{host}:{server.server_address[1]}", flush=True)
     try:

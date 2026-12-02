@@ -98,6 +98,18 @@ class ContentMismatch(Conflict):
     code = "content_mismatch"
 
 
+class FulfillmentConflict(Conflict):
+    """A physical-kit operation conflicts with the recorded inventory state."""
+
+    code = "fulfillment_conflict"
+
+
+class IdempotencyConflict(Conflict):
+    """The same idempotency key was reused with different request content."""
+
+    code = "idempotency_conflict"
+
+
 # ---------------------------------------------------------------------------
 # Small helpers
 # ---------------------------------------------------------------------------

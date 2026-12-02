@@ -14,12 +14,15 @@ written.
 
 ```sh
 python3 -m tactile serve --port 8000     # HTTP service on 127.0.0.1:8000
+python3 -m tactile serve --state state.json
+                                         # same, durable across restarts
 python3 -m tactile demo                  # print the built-in sample layout
 python3 -m tactile demo --json           # same, machine readable
 ```
 
 There are no third-party dependencies; Python 3.10+ with the standard library
-is enough.
+is enough. Without `--state` the service keeps everything in memory, which is
+what the existing release tests rely on.
 
 ## Tests
 
@@ -31,7 +34,9 @@ Tests are deterministic and re-runnable; every test that needs HTTP starts its
 own server on an ephemeral port. The suite covers geometry invariants, every
 break rule, both failure modes and their reasons, marker/digit repagination,
 minimal fill order, the full review/issue/read lifecycle, review scoping after a
-table revision, and the HTTP surface.
+table revision, the HTTP surface, and the physical kit closure (registration
+atomicity, reservations, handover, recalls, returns, idempotency, restart and
+recall-vs-delivery ordering).
 
 ## Content model
 
@@ -138,6 +143,107 @@ that would send the reader somewhere wrong.
 
 Issue numbers are `{artifact suffix}-{NNN}` and are burned only on issue.
 
+## Physical kits
+
+An issue is the logical leaflet. Physical copies are tracked separately, keyed
+by the issue number a reader holds; issuing and reading keep exactly the
+meaning described above.
+
+A **batch** is one print run of one direction of one issued issue: a batch
+number, the issue, `origin` or `destination`, and how many usable sheets it
+contains. A batch is only accepted for an issue that has actually been issued. A
+`GET /api/batches/{id}` reports `quantity`, `consumed` and `remaining`.
+
+A **kit** is one physical two-face set with a unique kit number. Its two sheets
+may come from different batches, but both must be the same issue and must
+carry the direction they are placed in. Registering kits at a station is all
+or nothing: a recalled batch, a direction or issue mismatch, a kit number that
+appears twice (in the request or already in the store), or a shortage in any
+named batch rejects the whole request and consumes nothing. Kit numbers are
+compared in natural order (`K-2` before `K-10`) wherever choices are made.
+
+A station **order** names an issue and a quantity. Open orders for the same
+station and issue are filled in creation order, and within each only the
+shortfall is filled; already-valid reservations are kept. Candidate kits are
+in-stock kits at that station for that issue, taken in kit-number order. Orders
+may therefore be partly reserved, and `GET /api/orders/{id}` always reports the
+current `reservations`, `reserved_count` and `shortfall`. Registering new kits
+or revoking reservations refills immediately under the same rules.
+
+**Handover** is all-or-nothing and happens once. `POST /api/orders/{id}/deliver`
+must name the complete current reservation, exactly. A list naming the order's
+old reservation after a recall has refilled it is refused
+(`delivery_does_not_match_reservation`), so a request holding stale kit numbers
+never hands over different physical kits by accident. A partly reserved order
+cannot be delivered (`not_fully_reserved`).
+
+A **recall** is per batch and permanent. Every kit with a sheet from that batch
+is isolated: in-stock and reserved kits become `quarantined` (reservations are
+revoked); delivered kits get a `pending_return` obligation. Affected station/issue
+orders are refilled from remaining valid stock at once. Because the two faces
+can be different batches, either batch can be used to trace a kit:
+`GET /api/batches/{id}/kits` lists every kit carrying a sheet from it, with
+station, order and status, so two recalls of the same kit resolve to the same
+record. A kit has at most one return obligation ever; a second recall only
+adds its batch id to that obligation, and a collected obligation stays collected
+even if it is recalled again. `GET /api/returns?batch=` lists obligations for a batch, including ones for kits
+that were delivered first and recalled later.
+
+Recall re-checks `required_batches` and `required_issues`: a registration whose
+batches were recalled between staging and commit is rejected as a whole.
+
+A delivered or returned kit is never distributed again. `POST /api/returns` with
+the kit numbers collects pending obligations and is the only way a kit moves to
+`returned`.
+
+### Kit states
+
+| State | Meaning |
+| --- | --- |
+| `in_stock` | at the station, available |
+| `reserved` | held for one open order |
+| `quarantined` | isolated by a recall, still physically at the station |
+| `delivered` | handed over, no recall yet |
+| `pending_return` | handed over and recalled; must be collected |
+| `returned` | collected; never reissued |
+
+### Ordering guarantees
+
+Recall and handover take the same lock, so they are ordered, not interleaved.
+If the handover commits first the kits are `delivered` and the recall turns them
+into `pending_return` obligations. If the recall commits first the kits are
+quarantined and the old handover request fails rather than delivering them.
+
+All write endpoints take an **idempotency key** (`Idempotency-Key` header, or
+`idempotency_key` in the body). The same key with the same canonical request
+body returns the stored response byte-for-byte and does not re-execute; the
+same key with different content is `409 idempotency_conflict`. Failures are not
+stored, so a rejected request can be corrected and retried under its key.
+
+With `--state FILE`, every successful mutation atomically rewrites the state
+file (artifacts, releases, batches, kits, orders, deliveries, return
+obligations and idempotency records) and start-up restores it. Registered batches
+therefore remain usable for further registration and tracing after a restart.
+
+### Fulfillment API
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/api/batches` | register a press batch |
+| GET | `/api/batches/{id}` | batch counts and kit numbers |
+| GET | `/api/batches/{id}/kits` | trace every kit from this batch |
+| POST | `/api/batches/{id}/recall` | recall permanently, cascade to kits |
+| POST | `/api/kits` | register kits into a station, all or nothing |
+| GET | `/api/kits/{id}` | kit state, batches, order, return, history |
+| GET | `/api/stock?station=&issue=` | station stock and state counts |
+| POST | `/api/orders` | create an order and reserve what is available |
+| GET | `/api/orders/{id}` | current reservation, shortfall, returns |
+| GET | `/api/orders?station=&issue=` | list orders |
+| POST | `/api/orders/{id}/deliver` | hand over the whole reservation once |
+| POST | `/api/returns` | collect returned kits |
+| GET | `/api/returns?batch=&status=&station=&issue=` | return obligations |
+| GET | `/api/issues/{issue}` | issue detail plus its batches and kits |
+
 ## HTTP API
 
 | Method | Path | Purpose |
@@ -157,7 +263,12 @@ Issue numbers are `{artifact suffix}-{NNN}` and are burned only on issue.
 | POST | `/api/releases/{id}/publish` | issue the set |
 | GET | `/api/issues/{issue}?orientation=&marker=&page=` | decode a held issue |
 
-Errors are JSON: `{"error": {"code", "message", "details": [...]}}`.
+Errors are JSON: `{"error": {"code", "message", "details": [...]}}`. The
+fulfillment endpoints use `fulfillment_conflict` (409) for refused kit
+operations, `idempotency_conflict` (409) for key reuse, and list one detail per
+problem found (e.g. `batch_recalled`, `orientation_mismatch`, `duplicate_kit`,
+`insufficient_quantity`, `not_fully_reserved`,
+`delivery_does_not_match_reservation`, `already_delivered`).
 
 ## Example
 
@@ -165,6 +276,41 @@ Errors are JSON: `{"error": {"code", "message", "details": [...]}}`.
 curl -s -X POST localhost:8000/api/artifacts \
   -H 'content-type: application/json' \
   -d "$(python3 -c 'import json; from tactile.samples import demo_payload; print(json.dumps(demo_payload()))')"
+```
+
+After publishing, the issue number printed by the response is the key for the
+physical side. A complete closure example:
+
+```sh
+ISSUE=<artifact suffix>-001
+
+# One batch per face, of that issued issue.
+curl -s -X POST localhost:8000/api/batches -H 'content-type: application/json' \
+  -H 'Idempotency-Key: b-origin' \
+  -d "{\"batch_id\":\"B-OR-1\",\"issue\":\"$ISSUE\",\"orientation\":\"origin\",\"quantity\":50}"
+curl -s -X POST localhost:8000/api/batches -H 'content-type: application/json' \
+  -H 'Idempotency-Key: b-dest' \
+  -d "{\"batch_id\":\"B-DE-1\",\"issue\":\"$ISSUE\",\"orientation\":\"destination\",\"quantity\":50}"
+
+# Make and place kits; faces from the same issue, possibly different batches.
+curl -s -X POST localhost:8000/api/kits -H 'content-type: application/json' \
+  -H 'Idempotency-Key: k-1' \
+  -d "{\"station\":\"central\",\"issue\":\"$ISSUE\",
+       \"kits\":[{\"kit_id\":\"K-1\",\"batches\":{\"origin\":\"B-OR-1\",
+       \"destination\":\"B-DE-1\"}}]}"
+
+# Order, hand over, then recall the origin face.
+curl -s -X POST localhost:8000/api/orders -H 'content-type: application/json' \
+  -d "{\"station\":\"central\",\"issue\":\"$ISSUE\",\"quantity\":1}"
+curl -s -X POST localhost:8000/api/orders/ord_0001/deliver \
+  -H 'content-type: application/json' -H 'Idempotency-Key: d-1' \
+  -d '{"kit_ids":["K-1"]}'
+curl -s -X POST localhost:8000/api/batches/B-OR-1/recall \
+  -H 'content-type: application/json' -d '{"reason":"embossing defect"}'
+
+# The handed-over kit is now pending return; collect it so it can never be reissued.
+curl -s -X POST localhost:8000/api/returns -H 'content-type: application/json' \
+  -d '{"kit_ids":["K-1"],"collected_by":"courier"}'
 ```
 
 The response's `current_release.faces` carries the digests to post back to
@@ -177,5 +323,7 @@ The response's `current_release.faces` carries the digests to post back to
 * `tactile/store.py` — releases, review scoping, diffing, issue.
 * `tactile/preview.py` — draft preview.
 * `tactile/reader.py` — issue numbers and marker decoding.
+* `tactile/fulfillment.py` — press batches, kits, orders, handover, returns, recalls.
+* `tactile/service.py` — composition, idempotency, durable state file.
 * `tactile/server.py` — HTTP handler; `tactile/__main__.py` — CLI.
 * `tactile/samples.py` — two sample table versions and a sample route.

@@ -1,6 +1,6 @@
 """Command line entry point.
 
-    python -m tactile serve [--host H] [--port P] [--verbose]
+    python -m tactile serve [--host H] [--port P] [--state FILE] [--verbose]
     python -m tactile demo [--table tb] [--json]
     python -m tactile layout ROUTE.json TABLE.json [--orientation O]
 """
@@ -43,6 +43,7 @@ def main(argv: list[str] | None = None) -> int:
     serve = sub.add_parser("serve", help="run the HTTP service")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
+    serve.add_argument("--state", default=None, help="JSON state file (durable when set)")
     serve.add_argument("--verbose", action="store_true")
 
     demo = sub.add_parser("demo", help="lay out the built-in sample")
@@ -58,9 +59,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command in (None, "serve"):
         options = args if args.command == "serve" else argparse.Namespace(
-            host="127.0.0.1", port=8000, verbose=False
+            host="127.0.0.1", port=8000, state=None, verbose=False
         )
-        server = make_server(options.host, options.port)
+        server = make_server(options.host, options.port, state_path=options.state)
         server.verbose = options.verbose
         print(f"listening on http://{options.host}:{server.server_address[1]}", flush=True)
         try:

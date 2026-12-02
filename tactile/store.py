@@ -260,11 +260,16 @@ def diff_layouts(
 
 
 class Store:
-    def __init__(self) -> None:
-        self._lock = threading.RLock()
+    def __init__(self, *, lock=None, on_change=None) -> None:
+        self._lock = lock if lock is not None else threading.RLock()
         self.artifacts: dict[str, dict[str, Any]] = {}
         self.releases: dict[str, dict[str, Any]] = {}
+        self.on_change = on_change
         self._release_counter = 0
+
+    def _changed(self) -> None:
+        if self.on_change is not None:
+            self.on_change()
 
     # -- helpers ---------------------------------------------------------
 
@@ -432,6 +437,7 @@ class Store:
             release = self._make_release(
                 artifact, route, table, layouts, None, "initial"
             )
+            self._changed()
             return self._artifact_view(artifact, release)
 
     def revise(
@@ -503,6 +509,7 @@ class Store:
             release = self._make_release(
                 artifact, route, table, layouts, baseline, reason
             )
+            self._changed()
             return self._artifact_view(artifact, release)
 
     def _artifact_view(
@@ -730,6 +737,7 @@ class Store:
                         "at": stamped,
                     }
                 )
+            self._changed()
             return self._release_detail(release)
 
     def supersede(self, artifact_id: str, *, reason: str) -> dict[str, Any]:
@@ -768,6 +776,7 @@ class Store:
                     )
             artifact["withdrawn"] = {"at": _now(), "reason": reason}
             artifact["current_release_id"] = None
+            self._changed()
             return self._artifact_view(artifact, None)
 
     def publish(self, release_id: str) -> dict[str, Any]:
@@ -807,6 +816,7 @@ class Store:
             release["review_log"].append(
                 {"action": "issued", "at": release["issued_at"]}
             )
+            self._changed()
             return self._release_detail(release)
 
     def find_issue(self, issue: str) -> dict[str, Any]:

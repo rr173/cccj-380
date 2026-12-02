@@ -5,6 +5,7 @@ expressed as token sequences that reference a versioned, phrase-to-braille-cell
 table.  Everything here is deterministic and standard-library only.
 """
 
+from .fulfillment import Fulfillment, kit_sort_key
 from .layout import allowed_breaks, encode_number, layout_all, layout_orientation
 from .model import (
     ORIENTATIONS,
@@ -18,14 +19,17 @@ from .model import (
     page_digest,
 )
 from .samples import SAMPLE_TABLES, demo_payload, sample_route
+from .service import Service
 from .store import Store, diff_layouts
 
 __all__ = [
+    "Fulfillment",
     "ORIENTATIONS",
     "ORIENTATION_LABELS",
     "Geometry",
     "Route",
     "SAMPLE_TABLES",
+    "Service",
     "Store",
     "Table",
     "TactileError",
@@ -35,6 +39,7 @@ __all__ = [
     "diff_layouts",
     "digest_of",
     "encode_number",
+    "kit_sort_key",
     "layout_all",
     "layout_orientation",
     "page_digest",
