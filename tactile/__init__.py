@@ -18,6 +18,7 @@ from .model import (
     digest_of,
     page_digest,
 )
+from .recovery import Recovery
 from .samples import SAMPLE_TABLES, demo_payload, sample_route
 from .service import Service
 from .store import Store, diff_layouts
@@ -27,6 +28,7 @@ __all__ = [
     "ORIENTATIONS",
     "ORIENTATION_LABELS",
     "Geometry",
+    "Recovery",
     "Route",
     "SAMPLE_TABLES",
     "Service",

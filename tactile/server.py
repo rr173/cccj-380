@@ -35,11 +35,27 @@ Physical kits and recalls
 ``GET  /api/returns?batch=|status=|station=|issue=``
 ``POST /api/returns``               {"kit_ids": [...], "collected_by"?}
 
+Press cost recovery
+-------------------
+``POST /api/batches/{id}/press``     {"press_id", "press_name"?}; immutable
+``GET  /api/batches/{id}/press``
+``GET  /api/presses`` / ``GET /api/presses/{id}``  account totals and basis
+``POST /api/fees``                   {"kit_id", "amount" cents, "memo"?}
+``GET  /api/fees?press=&kit=&issue=`` / ``GET /api/fees/{id}``
+``POST /api/dunnings``               {"press_id", "amount", "memo"?}
+``GET  /api/dunnings?press=&status=`` / ``GET /api/dunnings/{id}``
+``POST /api/dunnings/{id}/close``    {"reason"?}; releases the outstanding part
+``POST /api/payments``               {"bank_serial", "dunning_id", "amount", "memo"?}
+``GET  /api/payments?bank_serial=`` / ``GET /api/payments/{id}``
+``POST /api/refunds``                {"bank_serial", "payment_id", "amount", "memo"?}
+``GET  /api/refunds?press=&payment=`` / ``GET /api/refunds/{id}``
+
 Every write accepts an ``Idempotency-Key`` header, or an ``idempotency_key``
 body field.  The same key with the same canonical body replays the original
 response; the same key with a different body is ``409 idempotency_conflict``.
-With ``--state FILE`` all of the above is snapshotted atomically and restored
-on start-up.
+Payments and refunds additionally treat their bank serial number as a natural
+idempotency key.  With ``--state FILE`` all of the above is snapshotted
+atomically and restored on start-up.
 """
 
 from __future__ import annotations
@@ -157,6 +173,41 @@ SCHEMA = {
         "idempotency": (
             "Idempotency-Key header or idempotency_key body field; identical "
             "replay returns the first response, different content is 409."
+        ),
+    },
+    "recovery": {
+        "description": (
+            "Press cost recovery for recalled kits. Assign a press to each "
+            "batch, register one processing fee per collected kit, issue "
+            "demand notes against a press's open amount, then record bank "
+            "payments and refunds. All amounts are integer cents."
+        ),
+        "press_assignment": {"press_id": "string", "press_name": "string?"},
+        "fee": {"kit_id": "collected kit id", "amount": "int cents >= 1", "memo": "string?"},
+        "dunning": {"press_id": "string", "amount": "int cents <= issueable", "memo": "string?"},
+        "payment": {
+            "bank_serial": "unique incoming bank entry number",
+            "dunning_id": "open note to credit",
+            "amount": "int cents <= the note's outstanding balance",
+            "memo": "string?",
+        },
+        "refund": {
+            "bank_serial": "unique outgoing bank entry number",
+            "payment_id": "the payment being refunded",
+            "amount": "int cents <= the payment's unrefunded balance",
+            "memo": "string?",
+        },
+        "splitting": (
+            "One recalled face: its press carries the whole fee. Both faces "
+            "recalled: half each, the odd extra cent goes to the origin "
+            "direction; when one press prints both faces the shares combine. "
+            "The split is recomputed from live recall state, so recalling the "
+            "second face re-splits existing fees without rewriting issued notes."
+        ),
+        "bank_idempotency": (
+            "A bank serial is its own idempotency key: the same serial with the "
+            "same content returns the original entry; the same serial with "
+            "different content, or reused across payments and refunds, is 409."
         ),
     },
 }
@@ -321,6 +372,141 @@ class Handler(BaseHTTPRequestHandler):
                         marker=_one(query, "marker", required=False),
                     ),
                 )
+            return True
+        return False
+
+    # -- press cost recovery ---------------------------------------------
+
+    def _recovery_route(
+        self, method: str, parts: list[str], query: dict[str, list[str]]
+    ) -> bool:
+        if len(parts) < 2 or parts[0] != "api":
+            return False
+        recovery = self.service.recovery
+
+        # POST /api/batches/{id}/press  -> immutable press assignment
+        if (
+            len(parts) == 4
+            and parts[1] == "batches"
+            and parts[3] == "press"
+            and method == "POST"
+        ):
+            self._write(
+                "batch.press",
+                lambda data: recovery.assign_batch_press(parts[2], data),
+            )
+            return True
+        # GET /api/batches/{id}/press
+        if (
+            len(parts) == 4
+            and parts[1] == "batches"
+            and parts[3] == "press"
+            and method == "GET"
+        ):
+            self._send(200, recovery.get_batch_press(parts[2]))
+            return True
+
+        # Press accounts.
+        if parts[1:] == ["presses"] and method == "GET":
+            self._send(200, recovery.list_presses())
+            return True
+        if len(parts) == 3 and parts[1] == "presses" and method == "GET":
+            self._send(200, recovery.get_press(parts[2]))
+            return True
+
+        # Processing fees.
+        if parts[1:] == ["fees"] and method == "POST":
+            self._write("fee.register", lambda data: recovery.register_fee(data), status=201)
+            return True
+        if parts[1:] == ["fees"] and method == "GET":
+            self._send(
+                200,
+                recovery.list_fees(
+                    press=_one(query, "press", required=False),
+                    kit=_one(query, "kit", required=False),
+                    issue=_one(query, "issue", required=False),
+                ),
+            )
+            return True
+        if len(parts) == 3 and parts[1] == "fees" and method == "GET":
+            self._send(200, recovery.get_fee(parts[2]))
+            return True
+
+        # Demand notes.
+        if parts[1:] == ["dunnings"] and method == "POST":
+            self._write(
+                "dunning.issue", lambda data: recovery.issue_dunning(data), status=201
+            )
+            return True
+        if parts[1:] == ["dunnings"] and method == "GET":
+            self._send(
+                200,
+                recovery.list_dunnings(
+                    press=_one(query, "press", required=False),
+                    status=_one(query, "status", required=False),
+                ),
+            )
+            return True
+        if len(parts) == 3 and parts[1] == "dunnings" and method == "GET":
+            self._send(200, recovery.get_dunning(parts[2]))
+            return True
+        if (
+            len(parts) == 4
+            and parts[1] == "dunnings"
+            and parts[3] == "close"
+            and method == "POST"
+        ):
+            self._write(
+                "dunning.close", lambda data: recovery.close_dunning(parts[2], data)
+            )
+            return True
+
+        # Bank payments.
+        if parts[1:] == ["payments"] and method == "POST":
+            self._write(
+                "payment.register",
+                lambda data: recovery.register_payment(data),
+                status=201,
+            )
+            return True
+        if parts[1:] == ["payments"] and method == "GET":
+            serial = _one(query, "bank_serial", required=False)
+            if serial is not None:
+                self._send(200, recovery.find_payment_by_serial(serial))
+            else:
+                raise TactileError(
+                    "a payment lookup needs a bank_serial query parameter",
+                    details=[
+                        {
+                            "path": "bank_serial",
+                            "message": "use /api/payments?bank_serial=...",
+                        }
+                    ],
+                )
+            return True
+        if len(parts) == 3 and parts[1] == "payments" and method == "GET":
+            self._send(200, recovery.get_payment(parts[2]))
+            return True
+
+        # Refunds.
+        if parts[1:] == ["refunds"] and method == "POST":
+            self._write(
+                "refund.register",
+                lambda data: recovery.register_refund(data),
+                status=201,
+            )
+            return True
+        if parts[1:] == ["refunds"] and method == "GET":
+            self._send(
+                200,
+                recovery.list_refunds(
+                    press=_one(query, "press", required=False),
+                    payment=_one(query, "payment", required=False),
+                ),
+            )
+            return True
+        if len(parts) == 3 and parts[1] == "refunds" and method == "GET":
+            self._send(200, recovery.get_refund(parts[2]))
             return True
         return False
 
@@ -491,6 +677,8 @@ class Handler(BaseHTTPRequestHandler):
                         ),
                     )
             if self._fulfillment_route(method, parts, query):
+                return None
+            if self._recovery_route(method, parts, query):
                 return None
             if method == "GET" and parts == ["ui"]:
                 return self._send_html(200, UI_HTML)

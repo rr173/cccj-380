@@ -104,6 +104,12 @@ class FulfillmentConflict(Conflict):
     code = "fulfillment_conflict"
 
 
+class RecoveryConflict(Conflict):
+    """A press cost-recovery operation conflicts with the recorded accounts."""
+
+    code = "recovery_conflict"
+
+
 class IdempotencyConflict(Conflict):
     """The same idempotency key was reused with different request content."""
 

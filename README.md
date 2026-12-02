@@ -34,9 +34,14 @@ Tests are deterministic and re-runnable; every test that needs HTTP starts its
 own server on an ephemeral port. The suite covers geometry invariants, every
 break rule, both failure modes and their reasons, marker/digit repagination,
 minimal fill order, the full review/issue/read lifecycle, review scoping after a
-table revision, the HTTP surface, and the physical kit closure (registration
+table revision, the HTTP surface, the physical kit closure (registration
 atomicity, reservations, handover, recalls, returns, idempotency, restart and
-recall-vs-delivery ordering).
+recall-vs-delivery ordering), and the press recovery closure (immutable press
+assignment, the one-face/two-face and odd-cent fee split, re-splitting on a
+later recall, demand-note issueability and frozen basis, payment and refund
+bank-serial idempotency, note closure, overpayment offsets, account
+reconciliation, restart durability and concurrent note/payment/refund/recall
+ordering).
 
 ## Content model
 
@@ -196,6 +201,123 @@ A delivered or returned kit is never distributed again. `POST /api/returns` with
 the kit numbers collects pending obligations and is the only way a kit moves to
 `returned`.
 
+## Press cost recovery
+
+Recall evidence turns into money owed by the printing presses.  All amounts are
+integer **cents**; the service never collects money itself, it only records the
+bank entries a user types in.
+
+### Presses and processing fees
+
+A **press** is created the first time it is named on a batch.
+`POST /api/batches/{id}/press` records, after the fact, which press printed an
+existing batch.  The assignment is immutable: re-sending the same batch with a
+different press is `409 press_already_assigned`, while the same press is a
+stable no-op.
+
+Once a defective kit has been collected (`returned`), finance registers exactly
+one **processing fee** against it (`POST /api/fees`).  Both face batches must
+name their press first, otherwise the request is rejected with
+`press_not_assigned`, and a kit can never carry two fees
+(`fee_already_registered`).
+
+The fee is carried by the presses of the kit's *recalled* batches:
+
+* one face recalled → that face's press carries the whole fee;
+* both faces recalled → half each; for an odd fee the extra cent goes to the
+  positive (`origin`) direction, so 101 cents splits 51/50;
+* when one press printed both faces the two shares combine, so that press still
+  carries the whole fee.
+
+Liability is derived from the live recall state rather than stored, so when the
+other face is recalled later every existing fee is re-split automatically.  A
+press account (`GET /api/presses/{id}`) always shows the kit, batches,
+orientations and shares behind every cent of its current receivable.
+
+### Demand notes, payments and refunds
+
+Finance issues a **demand note** to one press for one amount
+(`POST /api/dunnings`).  The issueable amount is
+
+```
+max(0, current receivable − net receipts − outstanding balance of every open note)
+```
+
+so it can never go negative.  Asking for more is `409 amount_exceeds_issueable`,
+which reports the receivable, net receipts, open balance and the issueable cap.
+A note freezes the receivable basis it was issued on; later recalls or
+re-splits never rewrite an issued note, and payments can still be booked
+against it.
+
+`POST /api/payments` records one incoming bank entry against a note.  A note's
+cumulative payments cannot exceed its issued amount
+(`payment_exceeds_outstanding`), and a closed note accepts no new money
+(`dunning_closed`).  `POST /api/dunnings/{id}/close` gives up the part that has
+not arrived and releases that outstanding balance back into issueable capacity;
+the note itself, its payments and its refunds are all retained.
+
+`POST /api/refunds` records one or more outgoing entries against an earlier
+payment, each with its own bank serial, up to the payment total
+(`refund_exceeds_payment`).  A refund reduces the press's net receipts but never
+reopens or recreates the note the payment was applied to: the note keeps its
+received amount and outstanding balance, while the recovered capacity can be
+billed again through a new note.
+
+When net receipts exceed the current receivable the account shows an
+**overpaid** balance; any new receivable offsets that balance first, so the
+issueable amount stays zero until the overpayment is fully absorbed.
+
+### Bank-serial and idempotency rules
+
+A payment or refund's bank serial number is its natural idempotency key:
+re-sending the same serial with the same content returns the original
+registration (look it up again at `GET /api/payments?bank_serial=…`), while the
+same serial with different content — or reused across a payment and a refund —
+is `409 bank_serial_conflict`.  As with every other write, an
+`Idempotency-Key` header (or `idempotency_key` body field) also works, with the
+same replay/conflict semantics.
+
+After a closure, refund or liability transfer, the original note, payment and
+refund stay linked and queryable: notes list their payment ids, payments list
+their refund ids and net amount, and refunds name both the payment and the note.
+
+### Account reconciliation
+
+For every press, at every point in time, the figures reconcile:
+
+* the receivable items sum to `receivable`;
+* `net_received = gross_payments − refunds`;
+* the open notes' outstanding balances sum to `open_outstanding`;
+* `issueable = max(0, receivable − net_received − open_outstanding)`;
+* `overpaid = max(0, net_received − receivable)`.
+
+All recovery writes take the same lock as the fulfillment and release stores,
+so note issues, recall-driven re-splits, payments, closures and refunds are
+serialized into one total order.  Each confirmed mutation atomically rewrites
+the state file and is still there after a restart.
+
+### Recovery API
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/api/batches/{id}/press` | assign the batch's press (immutable) |
+| GET | `/api/batches/{id}/press` | batch-to-press assignment |
+| GET | `/api/presses` | all press accounts with totals |
+| GET | `/api/presses/{id}` | totals, receivable basis, notes and payments |
+| POST | `/api/fees` | register one processing fee for a returned kit |
+| GET | `/api/fees?press=&kit=&issue=` | fees, optionally filtered |
+| GET | `/api/fees/{id}` | one fee with its current per-press split |
+| POST | `/api/dunnings` | issue a demand note up to the issueable amount |
+| GET | `/api/dunnings?press=&status=` | list demand notes |
+| GET | `/api/dunnings/{id}` | note, frozen basis, payments and outstanding |
+| POST | `/api/dunnings/{id}/close` | waive the unreceived part, release the balance |
+| POST | `/api/payments` | record an incoming bank entry on a note |
+| GET | `/api/payments?bank_serial=` | find a payment by its bank serial |
+| GET | `/api/payments/{id}` | one payment with its refunds |
+| POST | `/api/refunds` | record a refund against a payment |
+| GET | `/api/refunds?press=&payment=` | list refunds |
+| GET | `/api/refunds/{id}` | one refund |
+
 ### Kit states
 
 | State | Meaning |
@@ -222,8 +344,9 @@ stored, so a rejected request can be corrected and retried under its key.
 
 With `--state FILE`, every successful mutation atomically rewrites the state
 file (artifacts, releases, batches, kits, orders, deliveries, return
-obligations and idempotency records) and start-up restores it. Registered batches
-therefore remain usable for further registration and tracing after a restart.
+obligations, press accounts with their fees/demand notes/payments/refunds and
+idempotency records) and start-up restores it. Registered batches therefore
+remain usable for further registration and tracing after a restart.
 
 ### Fulfillment API
 
@@ -324,6 +447,7 @@ The response's `current_release.faces` carries the digests to post back to
 * `tactile/preview.py` — draft preview.
 * `tactile/reader.py` — issue numbers and marker decoding.
 * `tactile/fulfillment.py` — press batches, kits, orders, handover, returns, recalls.
+* `tactile/recovery.py` — press accounts, processing fees, demand notes, payments, refunds.
 * `tactile/service.py` — composition, idempotency, durable state file.
 * `tactile/server.py` — HTTP handler; `tactile/__main__.py` — CLI.
 * `tactile/samples.py` — two sample table versions and a sample route.

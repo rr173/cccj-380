@@ -4,12 +4,15 @@ The HTTP layer talks to one :class:`Service`, which owns:
 
 * the release :class:`~tactile.store.Store` (artifacts, reviews, issues),
 * the physical :class:`~tactile.fulfillment.Fulfillment` inventory,
+* the press :class:`~tactile.recovery.Recovery` accounts (fees, demand notes,
+  bank payments and refunds),
 * an idempotency log for write requests,
 * one JSON state file that every mutation is snapshotted to.
 
-Both stores share a single re-entrant lock, so a recall and a delivery cannot
-interleave: the operation that takes the lock first produces its result, and
-the later one observes it (and fails if it is no longer valid).
+All three stores share a single re-entrant lock, so a recall, a delivery, a
+demand-note issue and a bank entry cannot interleave: the operation that takes
+the lock first produces its result, and the later one observes it (and fails if
+it is no longer valid).
 
 Idempotency
 -----------
@@ -31,6 +34,7 @@ from typing import Any
 
 from .fulfillment import Fulfillment
 from .model import IdempotencyConflict, Route, Table, canonical_json
+from .recovery import Recovery
 from .store import Store
 
 
@@ -114,6 +118,11 @@ class Service:
             lock=self._lock,
             on_change=self._persist,
         )
+        self.recovery = Recovery(
+            self.fulfillment,
+            lock=self._lock,
+            on_change=self._persist,
+        )
         self._idempotency: dict[str, dict[str, Any]] = {}
         self._restore()
 
@@ -121,7 +130,7 @@ class Service:
 
     def _snapshot(self) -> dict[str, Any]:
         return {
-            "version": 2,
+            "version": 3,
             "artifacts": self.store.artifacts,
             "releases": {
                 release_id: {**release, "reviews": _pair_entries(release["reviews"])}
@@ -136,6 +145,18 @@ class Service:
                 "order_seq": self.fulfillment._order_seq,
                 "delivery_seq": self.fulfillment._delivery_seq,
                 "return_seq": self.fulfillment._return_seq,
+            },
+            "recovery": {
+                "presses": self.recovery.presses,
+                "fees": self.recovery.fees,
+                "dunnings": self.recovery.dunnings,
+                "payments": self.recovery.payments,
+                "refunds": self.recovery.refunds,
+                "bank_serials": self.recovery.bank_serials,
+                "fee_seq": self.recovery._fee_seq,
+                "dunning_seq": self.recovery._dunning_seq,
+                "payment_seq": self.recovery._payment_seq,
+                "refund_seq": self.recovery._refund_seq,
             },
             "idempotency": self._idempotency,
         }
@@ -175,6 +196,19 @@ class Service:
             self.fulfillment._order_seq = fulfillment.get("order_seq", 0)
             self.fulfillment._delivery_seq = fulfillment.get("delivery_seq", 0)
             self.fulfillment._return_seq = fulfillment.get("return_seq", 0)
+
+            recovery = data.get("recovery", {})
+            self.recovery.presses = recovery.get("presses", {})
+            self.recovery.fees = recovery.get("fees", {})
+            self.recovery.dunnings = recovery.get("dunnings", {})
+            self.recovery.payments = recovery.get("payments", {})
+            self.recovery.refunds = recovery.get("refunds", {})
+            self.recovery.bank_serials = recovery.get("bank_serials", {})
+            self.recovery._fee_seq = recovery.get("fee_seq", 0)
+            self.recovery._dunning_seq = recovery.get("dunning_seq", 0)
+            self.recovery._payment_seq = recovery.get("payment_seq", 0)
+            self.recovery._refund_seq = recovery.get("refund_seq", 0)
+            self.recovery._sync_seqs()
             self._idempotency = data.get("idempotency", {})
 
     # -- idempotency -----------------------------------------------------
